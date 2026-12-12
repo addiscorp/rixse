@@ -1,9 +1,11 @@
 import { expect, test } from 'bun:test'
 import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
+import { createServer as httpsServer } from 'node:https'
 import { connect, createServer, type Socket } from 'node:net'
 import { join, resolve } from 'node:path'
 import * as tls from 'node:tls'
 import { mkdirSync } from 'node:fs'
+import { stationAuthority } from './ca'
 import { allowed, isPublic, serverName, startEgress } from './egress'
 
 function scratch() {
@@ -791,5 +793,379 @@ test('after a HelloRetryRequest, the second ClientHello must name the same host'
       up.server.close()
       rmSync(dir, { recursive: true, force: true })
     }
+  }
+})
+
+/** Sends one raw HTTP request to the station socket and reads the whole reply. */
+async function sendRaw(socketPath: string, request: string): Promise<string> {
+  const vm = await open(socketPath, request)
+  return new Promise<string>((r) => {
+    let all = ''
+    vm.on('data', (c) => (all += c.toString('latin1')))
+    vm.on('close', () => r(all))
+  })
+}
+
+/** Local HTTPS stand-in recording every request that reaches it. */
+async function httpsUpstream(dir: string, hosts: string[]) {
+  const world = await stationAuthority(join(dir, 'world-ca'))
+  const leaf = await world.leaf(hosts)
+  const seen: {
+    method?: string
+    url?: string
+    host?: string
+    sni?: string
+    auth?: string
+    proxyAuth?: string
+    hop?: string
+    custom?: string | string[]
+    body: string
+  }[] = []
+  const server = httpsServer({ key: leaf.key, cert: leaf.cert }, (req, res) => {
+    if (req.url === '/abort') {
+      res.writeHead(200, { 'content-length': '1000' })
+      res.write('partial')
+      setTimeout(() => res.destroy(), 20)
+      return
+    }
+    let body = ''
+    req.on('data', (c) => (body += c))
+    req.on('end', () => {
+      seen.push({
+        method: req.method,
+        url: req.url,
+        host: req.headers.host,
+        sni: (req.socket as { servername?: string }).servername,
+        auth: req.headers.authorization,
+        proxyAuth: req.headers['proxy-authorization'],
+        hop: req.headers['x-hop-secret'] as string | undefined,
+        custom: req.headers['x-custom'],
+        body,
+      })
+      if (req.method === 'HEAD') {
+        res.writeHead(200, { 'content-length': '42', 'x-seen': 'head' })
+        return res.end()
+      }
+      if (req.url === '/empty') {
+        res.writeHead(204)
+        return res.end()
+      }
+      res.writeHead(200, {
+        'content-type': 'application/json',
+        'set-cookie': ['a=1', 'b=2'],
+      })
+      res.end(JSON.stringify({ ok: true, url: req.url, body }))
+    })
+  })
+  await new Promise<void>((r) => server.listen(0, '127.0.0.1', r))
+  const port = (server.address() as { port: number }).port
+  return {
+    world,
+    server,
+    port,
+    seen,
+    upstream: async () => ({ address: '127.0.0.1', port, ca: world.cert }),
+  }
+}
+
+test('HTTPS forward-proxy forwards allowed GET, POST (Content-Length & chunked), HEAD and 204 over TLS', async () => {
+  const dir = scratch()
+  const up = await httpsUpstream(dir, [
+    'registry.example.test',
+    'api.github.example',
+  ])
+  const s = await station(dir, { upstream: up.upstream })
+  try {
+    // GET with query string, Authorization preserved, hop-by-hop headers dropped.
+    const getReply = await sendRaw(
+      s.socketPath,
+      [
+        'GET https://registry.example.test:443/v1/pkg?a=1&b=2 HTTP/1.1',
+        'Host: registry.example.test:443',
+        'Authorization: Bearer user-token',
+        'Proxy-Authorization: Basic c2VjcmV0',
+        'Connection: keep-alive, X-Hop-Secret',
+        'X-Hop-Secret: drop-me',
+        'X-Custom: one',
+        'X-Custom: two',
+        '',
+        '',
+      ].join('\r\n'),
+    )
+    expect(getReply).toStartWith('HTTP/1.1 200')
+    expect(getReply).toContain('"url":"/v1/pkg?a=1&b=2"')
+    expect(getReply).toContain('set-cookie: a=1')
+    expect(getReply).toContain('set-cookie: b=2')
+    expect(up.seen[0]).toEqual({
+      method: 'GET',
+      url: '/v1/pkg?a=1&b=2',
+      host: 'registry.example.test',
+      sni: 'registry.example.test',
+      auth: 'Bearer user-token',
+      proxyAuth: undefined,
+      hop: undefined,
+      custom: 'one, two',
+      body: '',
+    })
+
+    // POST with Content-Length + Expect: 100-continue on a wildcard-allowed host.
+    const payload = '{"hello":"world"}'
+    const postReply = await sendRaw(
+      s.socketPath,
+      [
+        'POST https://api.github.example/items HTTP/1.1',
+        'Host: api.github.example',
+        'Content-Type: application/json',
+        'Expect: 100-continue',
+        `Content-Length: ${payload.length}`,
+        '',
+        payload,
+      ].join('\r\n'),
+    )
+    expect(postReply).toStartWith('HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200')
+    expect(up.seen[1].method).toBe('POST')
+    expect(up.seen[1].sni).toBe('api.github.example')
+    expect(up.seen[1].body).toBe(payload)
+
+    // POST with Transfer-Encoding: chunked (multi-chunk + extension + trailer).
+    const chunkedReply = await sendRaw(
+      s.socketPath,
+      [
+        'POST https://registry.example.test/upload HTTP/1.1',
+        'Host: registry.example.test',
+        'Transfer-Encoding: chunked',
+        '',
+        '5;ext=1',
+        'hello',
+        '6',
+        ' world',
+        '0',
+        'X-Trailer: ignored',
+        '',
+        '',
+      ].join('\r\n'),
+    )
+    expect(chunkedReply).toStartWith('HTTP/1.1 200')
+    expect(up.seen[2].body).toBe('hello world')
+
+    // HEAD preserves Content-Length and sends no body; 204 sends no body.
+    const headReply = await sendRaw(
+      s.socketPath,
+      'HEAD https://registry.example.test/file HTTP/1.1\r\nHost: registry.example.test\r\n\r\n',
+    )
+    expect(headReply).toStartWith('HTTP/1.1 200')
+    expect(headReply.toLowerCase()).toContain('content-length: 42')
+    expect(headReply.toLowerCase()).not.toContain('transfer-encoding: chunked')
+    expect(headReply.endsWith('\r\n\r\n')).toBe(true)
+
+    const noContent = await sendRaw(
+      s.socketPath,
+      'DELETE https://registry.example.test/empty HTTP/1.1\r\nHost: registry.example.test\r\n\r\n',
+    )
+    expect(noContent).toStartWith('HTTP/1.1 204')
+    expect(noContent.endsWith('\r\n\r\n')).toBe(true)
+
+    const lines = s.audit().trim().split('\n')
+    expect(lines).toHaveLength(5)
+    expect(lines[0]).toContain('"kind":"proxy"')
+    expect(lines[0]).toContain('"host":"registry.example.test"')
+    expect(lines[0]).toContain('"result":200')
+  } finally {
+    s.server.close()
+    s.up.server.close()
+    up.server.close()
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('HTTPS forward-proxy refuses disallowed hosts, fires asked(host), and honours granted()', async () => {
+  const dir = scratch()
+  const up = await httpsUpstream(dir, ['other.example'])
+  const asks: string[] = []
+  const grants: string[] = []
+  const s = await station(dir, {
+    upstream: up.upstream,
+    asked: (host) => asks.push(host),
+    granted: () => grants,
+  })
+  try {
+    const refused = await sendRaw(
+      s.socketPath,
+      'GET https://other.example/secret HTTP/1.1\r\nHost: other.example\r\n\r\n',
+    )
+    expect(refused).toStartWith('HTTP/1.1 403')
+    expect(refused).toContain('not on the whitelist')
+    expect(asks).toEqual(['other.example'])
+    expect(up.seen).toEqual([])
+
+    // Granting the host takes effect on the very next request.
+    grants.push('other.example')
+    const ok = await sendRaw(
+      s.socketPath,
+      'GET https://other.example/ok HTTP/1.1\r\nHost: other.example\r\n\r\n',
+    )
+    expect(ok).toStartWith('HTTP/1.1 200')
+    expect(up.seen).toHaveLength(1)
+  } finally {
+    s.server.close()
+    s.up.server.close()
+    up.server.close()
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('HTTPS forward-proxy refuses private, loopback, metadata and mixed DNS results without dialing', async () => {
+  for (const addresses of [
+    ['127.0.0.1'],
+    ['::1'],
+    ['104.16.24.34', '169.254.169.254'],
+  ]) {
+    const dir = scratch()
+    const s = await station(dir, { resolve: async () => addresses })
+    try {
+      const reply = await sendRaw(
+        s.socketPath,
+        'GET https://registry.example.test/ HTTP/1.1\r\nHost: registry.example.test\r\n\r\n',
+      )
+      expect(reply, addresses.join(',')).toStartWith('HTTP/1.1 502')
+      expect(reply).toContain('not public')
+      expect(s.up.dialed).toEqual([])
+      expect(s.audit()).toContain('not public')
+    } finally {
+      s.server.close()
+      s.up.server.close()
+      rmSync(dir, { recursive: true, force: true })
+    }
+  }
+})
+
+test('HTTPS forward-proxy verifies the upstream certificate and cuts off aborted answers', async () => {
+  const dir = scratch()
+  const up = await httpsUpstream(dir, ['registry.example.test'])
+  const stranger = await stationAuthority(join(dir, 'stranger'))
+  const badCa = await station(dir, {
+    upstream: async () => ({
+      address: '127.0.0.1',
+      port: up.port,
+      ca: stranger.cert,
+    }),
+  })
+  const dir2 = scratch()
+  const wrongHost = await station(dir2, {
+    allow: ['other.example'],
+    upstream: up.upstream,
+  })
+  const dir3 = scratch()
+  const aborter = await station(dir3, { upstream: up.upstream })
+  try {
+    const r1 = await sendRaw(
+      badCa.socketPath,
+      'GET https://registry.example.test/ HTTP/1.1\r\nHost: registry.example.test\r\n\r\n',
+    )
+    expect(r1).toStartWith('HTTP/1.1 502')
+    expect(badCa.audit()).toContain('upstream:')
+
+    // Cert is valid for registry.example.test, NOT other.example.
+    const r2 = await sendRaw(
+      wrongHost.socketPath,
+      'GET https://other.example/ HTTP/1.1\r\nHost: other.example\r\n\r\n',
+    )
+    expect(r2).toStartWith('HTTP/1.1 502')
+    expect(wrongHost.audit()).toContain('upstream:')
+
+    // Upstream aborts mid-body: VM never gets a clean chunked terminator.
+    const r3 = await sendRaw(
+      aborter.socketPath,
+      'GET https://registry.example.test/abort HTTP/1.1\r\nHost: registry.example.test\r\n\r\n',
+    )
+    expect(r3).toStartWith('HTTP/1.1 200')
+    expect(r3).not.toContain('0\r\n\r\n')
+    expect(aborter.audit()).toContain('upstream broke off')
+  } finally {
+    badCa.server.close()
+    badCa.up.server.close()
+    wrongHost.server.close()
+    wrongHost.up.server.close()
+    aborter.server.close()
+    aborter.up.server.close()
+    up.server.close()
+    rmSync(dir, { recursive: true, force: true })
+    rmSync(dir2, { recursive: true, force: true })
+    rmSync(dir3, { recursive: true, force: true })
+  }
+})
+
+test('HTTPS forward-proxy refuses bad ports, schemes, URLs, Host mismatches and smuggling', async () => {
+  const dir = scratch()
+  const s = await station(dir)
+  try {
+    for (const [req, status, want] of [
+      ['GET http://registry.example.test/ HTTP/1.1\r\n\r\n', 403, 'plain HTTP'],
+      ['GET ftp://registry.example.test/ HTTP/1.1\r\n\r\n', 403, 'plain HTTP'],
+      [
+        'GET https://registry.example.test:8443/ HTTP/1.1\r\n\r\n',
+        403,
+        'only port 443',
+      ],
+      [
+        'GET https://registry.example.test:0443/ HTTP/1.1\r\n\r\n',
+        400,
+        'malformed proxy URL',
+      ],
+      [
+        'GET https://user:pass@registry.example.test/ HTTP/1.1\r\n\r\n',
+        400,
+        'malformed proxy URL',
+      ],
+      [
+        'GET https://[::1]/ HTTP/1.1\r\n\r\n',
+        400,
+        'malformed proxy URL',
+      ],
+      [
+        'GET https://registry.example.test//evil.example/x HTTP/1.1\r\n\r\n',
+        400,
+        'a path on the host itself only',
+      ],
+      [
+        'TRACE https://registry.example.test/ HTTP/1.1\r\n\r\n',
+        405,
+        "TRACE isn't passed on",
+      ],
+      [
+        'GET https://registry.example.test/ HTTP/1.1\r\nHost: evil.example\r\n\r\n',
+        421,
+        "Host isn't registry.example.test",
+      ],
+      [
+        'GET https://registry.example.test/ HTTP/1.1\r\nHost: registry.example.test\r\nHost: evil.example\r\n\r\n',
+        421,
+        "Host isn't registry.example.test",
+      ],
+      [
+        'POST https://registry.example.test/ HTTP/1.1\r\nContent-Length: 5\r\nTransfer-Encoding: chunked\r\n\r\n',
+        400,
+        'both content-length and transfer-encoding',
+      ],
+      [
+        'POST https://registry.example.test/ HTTP/1.1\r\nTransfer-Encoding: gzip\r\n\r\n',
+        400,
+        'unsupported transfer-encoding',
+      ],
+      [
+        'POST https://registry.example.test/ HTTP/1.1\r\nContent-Length: 99999999\r\n\r\n',
+        413,
+        'body too large',
+      ],
+    ] as const) {
+      const reply = await sendRaw(s.socketPath, req)
+      expect(reply, req).toStartWith(`HTTP/1.1 ${status}`)
+      expect(reply, req).toContain(want)
+    }
+    expect(s.up.dialed).toEqual([])
+  } finally {
+    s.server.close()
+    s.up.server.close()
+    rmSync(dir, { recursive: true, force: true })
   }
 })

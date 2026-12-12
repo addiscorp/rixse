@@ -3,14 +3,21 @@
 // request. Each connection is either:
 //   CONNECT host:443  a domain on the zone's whitelist: bytes are passed both
 //                     ways once the TLS server name matches; nothing decrypted
+//   https://host/...  an HTTPS forward-proxy request (e.g. workerd's
+//                     globalOutbound): checked against the same whitelist,
+//                     intercepted when the station holds keys or rules for it,
+//                     otherwise forwarded over TLS to a checked public address
 //   /<route>/...      a named route (the model API): the placeholder the VM
 //                     sends is replaced with the real key, here and only here
 // Anything else is refused. One audit line per connection, never a key.
 import { appendFileSync } from 'node:fs'
 import { lookup } from 'node:dns/promises'
+import type { ClientRequest } from 'node:http'
+import { request as httpsRequest } from 'node:https'
 import { connect, createServer, type Server, type Socket } from 'node:net'
+import { checkServerIdentity } from 'node:tls'
 import { allowed, isPublic } from './hosts'
-import type { Intercept } from './intercept'
+import type { Intercept, Upstream } from './intercept'
 
 /** Ports a whitelisted domain may be reached on. */
 const TLS_PORT = 443
@@ -53,6 +60,18 @@ const DROPPED_RESPONSE_HEADERS = new Set([
   'connection',
   'content-encoding',
 ])
+/** Hop-by-hop headers never passed on by forward-proxy HTTPS requests. */
+const PROXY_HOP_HEADERS = new Set([
+  'connection',
+  'keep-alive',
+  'proxy-authorization',
+  'proxy-connection',
+  'te',
+  'trailer',
+  'transfer-encoding',
+  'upgrade',
+  'expect',
+])
 
 export interface Route {
   /** Where the route's requests go: `https://api.anthropic.com`. */
@@ -82,6 +101,8 @@ export interface EgressOptions {
   dial?: (address: string, port: number) => Socket
   /** How a whitelisted name is resolved; tests give fixed addresses. */
   resolve?: (host: string) => Promise<string[]>
+  /** Where an HTTPS forward-proxy host goes; tests point it at a local stand-in. */
+  upstream?: (host: string) => Promise<Upstream>
   /** Hosts a person allowed beyond `allow` (escalations.ts), read on every
    *  connection so a yes takes effect at once. */
   granted?: () => string[]
@@ -170,6 +191,8 @@ interface Head {
   method: string
   target: string
   headers: Map<string, string>
+  /** Raw header pairs [name, value, ...] preserving order, case and duplicates. */
+  rawHeaders: string[]
   /** Bytes that arrived after the head (a body, or the start of TLS). */
   rest: Buffer
 }
@@ -194,20 +217,24 @@ function parseHead(buffer: Buffer): Head | null | undefined {
   )
     return null
   const headers = new Map<string, string>()
+  const rawHeaders: string[] = []
   for (const line of lines.slice(1)) {
     const colon = line.indexOf(':')
     if (colon <= 0) return null
-    const name = line.slice(0, colon).trim().toLowerCase()
+    const rawName = line.slice(0, colon).trim()
+    const name = rawName.toLowerCase()
     const value = line.slice(colon + 1).trim()
     if (!HEADER_NAME.test(name) || !HEADER_VALUE.test(value)) return null
     // A repeated content-length could mean two different bodies: refused.
     if (name === 'content-length' && headers.has(name)) return null
     headers.set(name, value)
+    rawHeaders.push(rawName, value)
   }
   return {
     method: parts[0],
     target: parts[1],
     headers,
+    rawHeaders,
     rest: buffer.subarray(end + 4),
   }
 }
@@ -309,6 +336,108 @@ function finishSocket(socket: Socket, data?: string) {
   if (data === undefined) socket.end()
   else socket.end(data)
   setTimeout(() => socket.destroy(), LINGER_MS).unref()
+}
+
+/** Writes to `socket` and waits for drain so a slow VM doesn't buffer whole responses. */
+async function writeSocket(socket: Socket, data: string | Uint8Array) {
+  const ok =
+    typeof data === 'string'
+      ? socket.write(data, 'latin1')
+      : socket.write(data)
+  if (ok || socket.destroyed) return
+  await new Promise<void>((r) => {
+    const go = () => {
+      socket.off('drain', go)
+      socket.off('close', go)
+      r()
+    }
+    socket.on('drain', go)
+    socket.on('close', go)
+  })
+}
+
+/** Header names listed in any `Connection` header (hop-by-hop per RFC 9110). */
+function connectionTokens(rawHeaders: string[]): Set<string> {
+  const out = new Set<string>()
+  for (let i = 0; i + 1 < rawHeaders.length; i += 2) {
+    if (rawHeaders[i].toLowerCase() !== 'connection') continue
+    for (const token of rawHeaders[i + 1].split(',')) {
+      const t = token.trim().toLowerCase()
+      if (t) out.add(t)
+    }
+  }
+  return out
+}
+
+class BodyError extends Error {
+  constructor(
+    readonly status: number,
+    message: string,
+  ) {
+    super(message)
+  }
+}
+
+/** Reads an HTTP/1.1 chunked request body, reserving each chunk against the
+ *  station's body limits before reading it. */
+async function readChunkedBody(
+  socket: Socket,
+  start: Buffer,
+  reserve: (bytes: number) => void,
+): Promise<Buffer> {
+  const parts: Buffer[] = []
+  let total = 0
+  let buf: Buffer<ArrayBufferLike> = start
+  while (true) {
+    buf = await readUntil(
+      socket,
+      (b) => (b.indexOf('\r\n') >= 0 ? b : undefined),
+      buf,
+      MAX_HEAD,
+    ).catch(() => {
+      throw new BodyError(400, 'incomplete body')
+    })
+    const crlf = buf.indexOf('\r\n')
+    if (crlf > MAX_HEAD) throw new BodyError(400, 'malformed chunked body')
+    const line = buf.subarray(0, crlf).toString('latin1')
+    buf = buf.subarray(crlf + 2)
+    const sizeText = line.split(';', 1)[0].trim()
+    if (!/^[0-9a-f]{1,8}$/i.test(sizeText))
+      throw new BodyError(400, 'malformed chunked body')
+    const size = parseInt(sizeText, 16)
+    if (size === 0) {
+      await readUntil(
+        socket,
+        (b) =>
+          (b.length >= 2 && b[0] === 0x0d && b[1] === 0x0a) ||
+          b.indexOf('\r\n\r\n') >= 0
+            ? b
+            : undefined,
+        buf,
+        MAX_HEAD,
+      ).catch(() => {
+        throw new BodyError(400, 'incomplete body')
+      })
+      return Buffer.concat(parts)
+    }
+    if (total + size > MAX_BODY) throw new BodyError(413, 'body too large')
+    reserve(size)
+    total += size
+    const need = size + 2
+    buf = await readUntil(
+      socket,
+      (b) => (b.length >= need ? b : undefined),
+      buf,
+      Math.max(need, MAX_BODY) + MAX_HEAD,
+      need,
+    ).catch(() => {
+      throw new BodyError(400, 'incomplete body')
+    })
+    if (buf[size] !== 0x0d || buf[size + 1] !== 0x0a)
+      throw new BodyError(400, 'malformed chunked body')
+    parts.push(buf.subarray(0, size))
+    buf = buf.subarray(need)
+  }
 }
 
 /** Starts serving one VM's way out. Close the returned server to stop. */
@@ -661,33 +790,15 @@ export async function startEgress(options: EgressOptions): Promise<Server> {
       if (!noBody) out.push('transfer-encoding: chunked')
       out.push('connection: close', '', '')
       let bytes = 0
-      // Write and wait for the VM to read: a VM that stops reading doesn't make
-      // the station hold the whole response.
-      const send = async (data: string | Uint8Array) => {
-        const ok =
-          typeof data === 'string'
-            ? socket.write(data, 'latin1')
-            : socket.write(data)
-        if (ok || socket.destroyed) return
-        await new Promise<void>((r) => {
-          const go = () => {
-            socket.off('drain', go)
-            socket.off('close', go)
-            r()
-          }
-          socket.on('drain', go)
-          socket.on('close', go)
-        })
-      }
       try {
-        await send(out.join('\r\n'))
+        await writeSocket(socket, out.join('\r\n'))
         if (response.body && !noBody)
           for await (const chunk of response.body) {
             if (socket.destroyed) break
             bytes += chunk.length
-            await send(`${chunk.length.toString(16)}\r\n`)
-            await send(chunk)
-            await send('\r\n')
+            await writeSocket(socket, `${chunk.length.toString(16)}\r\n`)
+            await writeSocket(socket, chunk)
+            await writeSocket(socket, '\r\n')
           }
         finishSocket(socket, noBody ? undefined : '0\r\n\r\n')
         audit({ ...entry, result: response.status, down: bytes })
@@ -697,6 +808,379 @@ export async function startEgress(options: EgressOptions): Promise<Server> {
       }
     } finally {
       bodiesInFlight -= length
+    }
+  }
+
+  const forward = async (socket: Socket, head: Head) => {
+    const match =
+      /^https:\/\/([a-z0-9.-]{1,253})(?::(\d{1,5}))?([/?][^\s#]*)?$/i.exec(
+        head.target,
+      )
+    if (
+      !match ||
+      (match[2] !== undefined && !/^[1-9]\d{0,4}$/.test(match[2]))
+    )
+      return refuse(socket, 400, 'malformed proxy URL', {
+        kind: 'proxy',
+        method: head.method,
+        target: head.target.split('?')[0],
+      })
+    const host = match[1].toLowerCase().replace(/\.$/, '')
+    if (
+      !host ||
+      host.startsWith('.') ||
+      host.endsWith('.') ||
+      host.includes('..')
+    )
+      return refuse(socket, 400, 'malformed proxy URL', {
+        kind: 'proxy',
+        method: head.method,
+        target: head.target.split('?')[0],
+      })
+    const port = match[2] === undefined ? TLS_PORT : Number(match[2])
+    const rawPath = match[3]
+    const target = !rawPath
+      ? '/'
+      : rawPath.startsWith('?')
+        ? '/' + rawPath
+        : rawPath
+    const entry = {
+      kind: 'proxy',
+      host,
+      method: head.method,
+      path: target.split('?')[0],
+    }
+    if (port !== TLS_PORT) return refuse(socket, 403, 'only port 443', entry)
+    if (!/^\/(?!\/)/.test(target))
+      return refuse(socket, 400, 'a path on the host itself only', entry)
+    if (head.method === 'TRACE')
+      return refuse(socket, 405, "TRACE isn't passed on", entry)
+    // If the client sent Host, there must be at most one and it must match the URL.
+    const hostHeaders: string[] = []
+    for (let i = 0; i + 1 < head.rawHeaders.length; i += 2)
+      if (head.rawHeaders[i].toLowerCase() === 'host')
+        hostHeaders.push(head.rawHeaders[i + 1])
+    if (
+      hostHeaders.length > 1 ||
+      (hostHeaders.length === 1 &&
+        hostHeaders[0]
+          .toLowerCase()
+          .replace(/:443$/, '')
+          .replace(/\.$/, '') !== host)
+    )
+      return refuse(socket, 421, `Host isn't ${host}`, entry)
+    if (
+      head.headers.has('transfer-encoding') &&
+      head.headers.has('content-length')
+    )
+      return refuse(
+        socket,
+        400,
+        'both content-length and transfer-encoding',
+        entry,
+      )
+    // Same access check as CONNECT: keyed hosts are opened, governed hosts
+    // are opened when listed, everything else needs the whitelist or a grant.
+    const listed =
+      allowed(host, options.allow) ||
+      allowed(host, options.granted?.() ?? [])
+    const opened =
+      (options.intercept?.handles(host) ?? false) ||
+      (listed && (options.intercept?.governs(host) ?? false))
+    if (!opened && !listed) {
+      try {
+        options.asked?.(host)
+      } catch {
+        /* An ask that can't be written is still a refusal. */
+      }
+      return refuse(
+        socket,
+        403,
+        'not on the whitelist; asked for it, a person decides (mirab escalations)',
+        entry,
+      )
+    }
+    const connTokens = connectionTokens(head.rawHeaders)
+    // A host the station opens: route through intercept's plain HTTP server
+    // so secrets, rules, redaction and audit work identically to CONNECT.
+    if (opened) {
+      const lines = [
+        `${head.method} ${target} HTTP/1.1`,
+        `Host: ${host}`,
+        'Connection: close',
+      ]
+      for (let i = 0; i + 1 < head.rawHeaders.length; i += 2) {
+        const lower = head.rawHeaders[i].toLowerCase()
+        if (
+          lower === 'host' ||
+          lower === 'connection' ||
+          lower === 'proxy-connection' ||
+          (connTokens.has(lower) &&
+            lower !== 'content-length' &&
+            lower !== 'transfer-encoding')
+        )
+          continue
+        lines.push(`${head.rawHeaders[i]}: ${head.rawHeaders[i + 1]}`)
+      }
+      const first = Buffer.concat([
+        Buffer.from(lines.join('\r\n') + '\r\n\r\n', 'latin1'),
+        head.rest,
+      ])
+      return options.intercept!.forward(socket, first)
+    }
+    const teValues: string[] = []
+    for (let i = 0; i + 1 < head.rawHeaders.length; i += 2)
+      if (head.rawHeaders[i].toLowerCase() === 'transfer-encoding')
+        teValues.push(head.rawHeaders[i + 1])
+    const isChunked = teValues.length > 0
+    if (
+      teValues.length > 1 ||
+      (teValues.length === 1 && teValues[0].toLowerCase() !== 'chunked')
+    )
+      return refuse(socket, 400, 'unsupported transfer-encoding', entry)
+    let length = 0
+    if (!isChunked) {
+      const lengthHeader = head.headers.get('content-length') ?? '0'
+      if (!/^\d{1,10}$/.test(lengthHeader))
+        return refuse(socket, 400, 'bad content-length', entry)
+      length = Number(lengthHeader)
+      if (length > MAX_BODY) return refuse(socket, 413, 'body too large', entry)
+      if (bodiesInFlight + length > MAX_BODIES_IN_FLIGHT)
+        return refuse(socket, 503, 'busy; try again', entry)
+    }
+    let heldBytes = 0
+    const reserve = (n: number) => {
+      if (bodiesInFlight + n > MAX_BODIES_IN_FLIGHT)
+        throw new BodyError(503, 'busy; try again')
+      bodiesInFlight += n
+      heldBytes += n
+    }
+    try {
+      if (head.headers.get('expect')?.toLowerCase() === '100-continue')
+        socket.write('HTTP/1.1 100 Continue\r\n\r\n', 'latin1')
+      let body: Buffer<ArrayBufferLike>
+      if (isChunked) {
+        try {
+          body = await readChunkedBody(socket, head.rest, reserve)
+        } catch (e) {
+          const err =
+            e instanceof BodyError ? e : new BodyError(400, 'incomplete body')
+          return refuse(socket, err.status, err.message, entry)
+        }
+      } else if (length > 0) {
+        reserve(length)
+        try {
+          body = await readUntil(
+            socket,
+            (b) => (b.length >= length ? b.subarray(0, length) : undefined),
+            head.rest,
+            MAX_BODY,
+            length,
+          )
+        } catch {
+          return refuse(socket, 400, 'incomplete body', entry)
+        }
+      } else {
+        body = Buffer.alloc(0)
+      }
+      if (socket.destroyed) return audit({ ...entry, result: 'closed by the VM' })
+      // Resolve and verify every address is public before dialing, unless
+      // overridden by a test upstream.
+      let upTarget: Upstream
+      if (options.upstream) {
+        try {
+          upTarget = await withTimeout(options.upstream(host), HEAD_TIMEOUT_MS)
+        } catch {
+          return refuse(socket, 502, 'upstream unreachable', entry)
+        }
+      } else {
+        let addresses: string[]
+        try {
+          addresses = await withTimeout(resolve(host), HEAD_TIMEOUT_MS)
+        } catch {
+          return refuse(socket, 502, 'does not resolve', entry)
+        }
+        if (socket.destroyed)
+          return audit({ ...entry, result: 'closed by the VM' })
+        if (!addresses.length || !addresses.every(isPublic))
+          return refuse(
+            socket,
+            502,
+            'resolves to an address that is not public',
+            entry,
+          )
+        let chosen: string | undefined
+        for (const address of addresses) {
+          const attempt = dial(address, TLS_PORT)
+          const connected = await new Promise<boolean>((r) => {
+            attempt.setTimeout(DIAL_TIMEOUT_MS, () => r(false))
+            attempt.once('connect', () => r(true))
+            attempt.once('error', () => r(false))
+          })
+          attempt.destroy()
+          if (socket.destroyed)
+            return audit({ ...entry, result: 'closed by the VM' })
+          if (connected) {
+            chosen = address
+            break
+          }
+        }
+        if (!chosen) return refuse(socket, 502, 'no address answered', entry)
+        upTarget = { address: chosen, port: TLS_PORT }
+      }
+      const headers: Record<string, string | string[]> = { host }
+      for (let i = 0; i + 1 < head.rawHeaders.length; i += 2) {
+        const lower = head.rawHeaders[i].toLowerCase()
+        if (
+          lower === 'host' ||
+          lower === 'content-length' ||
+          PROXY_HOP_HEADERS.has(lower) ||
+          connTokens.has(lower)
+        )
+          continue
+        const prev = headers[lower]
+        headers[lower] =
+          prev === undefined
+            ? head.rawHeaders[i + 1]
+            : ([] as string[]).concat(prev, head.rawHeaders[i + 1])
+      }
+      if (
+        body.length > 0 ||
+        isChunked ||
+        head.headers.has('content-length')
+      )
+        headers['content-length'] = String(body.length)
+      let audited = false
+      const log = (extra: Record<string, unknown>) => {
+        if (audited) return
+        audited = true
+        audit({ ...entry, ...extra })
+      }
+      await new Promise<void>((done) => {
+        let settled = false
+        let responseStarted = false
+        const settle = () => {
+          if (settled) return
+          settled = true
+          done()
+        }
+        let up: ClientRequest
+        try {
+          up = httpsRequest({
+            host: upTarget.address,
+            port: upTarget.port,
+            servername: host,
+            method: head.method,
+            path: target,
+            headers,
+            agent: false,
+            ca: upTarget.ca,
+            // Verify the host's own certificate, whatever address it was dialed at.
+            checkServerIdentity: (_, cert) => checkServerIdentity(host, cert),
+            timeout: DIAL_TIMEOUT_MS,
+          })
+        } catch {
+          log({ result: "the request can't be sent" })
+          finishSocket(
+            socket,
+            "HTTP/1.1 400 the request can't be sent\r\ncontent-type: text/plain\r\nconnection: close\r\n\r\nmirab station: the request can't be sent\n",
+          )
+          return settle()
+        }
+        up.on('socket', (s) => {
+          s.once('secureConnect', () => up.setTimeout(ROUTE_TIMEOUT_MS))
+        })
+        const onSocketClose = () => {
+          log({ result: 'closed by the VM' })
+          up.destroy()
+          settle()
+        }
+        socket.once('close', onSocketClose)
+        up.on('timeout', () => up.destroy(new Error('timed out')))
+        up.on('error', (e) => {
+          socket.off('close', onSocketClose)
+          if (!responseStarted) {
+            log({ result: `upstream: ${e.message}` })
+            if (!socket.destroyed)
+              finishSocket(
+                socket,
+                'HTTP/1.1 502 upstream unreachable\r\ncontent-type: text/plain\r\nconnection: close\r\n\r\nmirab station: upstream unreachable\n',
+              )
+          } else {
+            socket.destroy()
+          }
+          settle()
+        })
+        up.on('response', (answer) => {
+          responseStarted = true
+          void (async () => {
+            const status = answer.statusCode ?? 502
+            const noBody =
+              head.method === 'HEAD' || status === 204 || status === 304
+            const resHop = new Set(PROXY_HOP_HEADERS)
+            if (typeof answer.headers.connection === 'string')
+              for (const token of answer.headers.connection.split(',')) {
+                const t = token.trim().toLowerCase()
+                if (t) resHop.add(t)
+              }
+            const out = [
+              `HTTP/1.1 ${status} ${(answer.statusMessage || 'OK').replace(/[\r\n]/g, ' ')}`,
+            ]
+            for (let i = 0; i + 1 < answer.rawHeaders.length; i += 2) {
+              const name = answer.rawHeaders[i]
+              const lower = name.toLowerCase()
+              if (resHop.has(lower)) continue
+              if (!noBody && lower === 'content-length') continue
+              out.push(`${name}: ${answer.rawHeaders[i + 1]}`)
+            }
+            if (!noBody) out.push('transfer-encoding: chunked')
+            out.push('connection: close', '', '')
+            let bytes = 0
+            try {
+              await writeSocket(socket, out.join('\r\n'))
+              if (noBody) {
+                answer.resume()
+              } else {
+                for await (const chunk of answer) {
+                  if (socket.destroyed) break
+                  bytes += chunk.length
+                  await writeSocket(socket, `${chunk.length.toString(16)}\r\n`)
+                  await writeSocket(socket, chunk)
+                  await writeSocket(socket, '\r\n')
+                }
+              }
+              socket.off('close', onSocketClose)
+              if (socket.destroyed) {
+                log({ result: 'stopped', up: body.length, down: bytes })
+              } else if (!noBody && !answer.complete) {
+                log({
+                  result: 'upstream broke off',
+                  up: body.length,
+                  down: bytes,
+                })
+                socket.destroy()
+              } else {
+                finishSocket(socket, noBody ? undefined : '0\r\n\r\n')
+                log({ result: status, up: body.length, down: bytes })
+              }
+            } catch {
+              socket.off('close', onSocketClose)
+              log({
+                result: 'upstream broke off',
+                up: body.length,
+                down: bytes,
+              })
+              socket.destroy()
+            } finally {
+              settle()
+            }
+          })()
+        })
+        if (body.length) up.end(body)
+        else up.end()
+      })
+    } finally {
+      bodiesInFlight -= heldBytes
     }
   }
 
@@ -712,6 +1196,7 @@ export async function startEgress(options: EgressOptions): Promise<Server> {
       return refuse(socket, 400, 'malformed request', { kind: 'malformed' })
     if (head.method === 'CONNECT') return tunnel(socket, head)
     if (head.target.startsWith('/')) return route(socket, head)
+    if (/^https:\/\//i.test(head.target)) return forward(socket, head)
     refuse(socket, 403, 'plain HTTP to other hosts is not allowed', {
       kind: 'http',
       target: head.target.split('?')[0],

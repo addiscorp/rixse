@@ -344,6 +344,7 @@ export async function gateway(o: {
         intercept,
         granted,
         asked,
+        upstream: o.upstream,
       }),
     close: async () => {
       watcher?.close()

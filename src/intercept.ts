@@ -8,7 +8,12 @@
 import { mkdtemp, rm } from 'node:fs/promises'
 import { request as httpsRequest } from 'node:https'
 import { Transform } from 'node:stream'
-import type { ClientRequest, IncomingMessage, ServerResponse } from 'node:http'
+import {
+  createServer as createHttpServer,
+  type ClientRequest,
+  type IncomingMessage,
+  type ServerResponse,
+} from 'node:http'
 import { createServer } from 'node:https'
 import { connect, type Socket } from 'node:net'
 import { tmpdir } from 'node:os'
@@ -223,6 +228,9 @@ export interface Intercept {
   send(r: Held, value: InterceptOptions['value']): Promise<SendResult>
   /** Takes over a VM connection whose TLS hello (and anything after) is `first`. */
   open(vm: Socket, first: Buffer): void
+  /** Takes over a VM connection carrying one plain HTTP forward-proxy request
+   *  (rewritten to origin-form with Host and Connection: close). */
+  forward(vm: Socket, first: Buffer): void
   close(): Promise<void>
 }
 
@@ -321,9 +329,15 @@ export async function startIntercept(o: InterceptOptions): Promise<Intercept> {
       timeout: REQUEST_TIMEOUT_MS,
     })
 
-  const handle = async (req: IncomingMessage, res: ServerResponse) => {
-    const host = String(
-      (req.socket as { servername?: string }).servername ?? '',
+  const handle = async (
+    req: IncomingMessage,
+    res: ServerResponse,
+    plain = false,
+  ) => {
+    const host = (
+      plain
+        ? String(req.headers.host ?? '')
+        : String((req.socket as { servername?: string }).servername ?? '')
     ).toLowerCase()
     const target = req.url ?? ''
     const entry = {
@@ -480,6 +494,7 @@ export async function startIntercept(o: InterceptOptions): Promise<Intercept> {
           continue
         back.push(raw[i], redactText(raw[i + 1], revealed))
       }
+      if (plain) back.push('connection', 'close')
       res.writeHead(answer.statusCode ?? 502, back)
       const body = revealed.length ? answer.pipe(new Redact(revealed)) : answer
       body.pipe(res)
@@ -519,10 +534,26 @@ export async function startIntercept(o: InterceptOptions): Promise<Intercept> {
         res.end()
       }),
   )
+  // One-request-per-connection plain HTTP server for forward-proxy requests
+  // (e.g. workerd's globalOutbound) on hosts the station opens.
+  const seen = new WeakSet<Socket>()
+  const plainServer = createHttpServer((req, res) => {
+    if (seen.has(req.socket)) return void req.socket.destroy()
+    seen.add(req.socket)
+    void handle(req, res, true).catch(() => {
+      if (res.headersSent) return void res.destroy()
+      res.writeHead(502, { connection: 'close' })
+      res.end()
+    })
+  })
   // Unix socket paths are limited to 104 bytes on macOS.
   const dir = await mkdtemp(join(tmpdir(), 'mi-'))
   const socketPath = join(dir, 's')
-  await new Promise<void>((r) => server.listen(socketPath, r))
+  const plainSocketPath = join(dir, 'p')
+  await Promise.all([
+    new Promise<void>((r) => server.listen(socketPath, r)),
+    new Promise<void>((r) => plainServer.listen(plainSocketPath, r)),
+  ])
   const open = new Set<Socket>()
   const send = async (
     r: Held,
@@ -624,9 +655,34 @@ export async function startIntercept(o: InterceptOptions): Promise<Intercept> {
       inner.pipe(vm)
       vm.resume()
     },
+    forward(vm, first) {
+      const inner = connect(plainSocketPath)
+      open.add(inner)
+      inner.on('close', () => {
+        open.delete(inner)
+        if (!vm.destroyed) {
+          vm.end()
+          setTimeout(() => vm.destroy(), 2_000).unref()
+        }
+      })
+      inner.on('error', () => vm.destroy())
+      vm.on('error', () => inner.destroy())
+      vm.on('close', () => inner.destroy())
+      vm.setTimeout(IDLE_MS, () => vm.destroy())
+      // Do not forward the VM's half-close to inner: the guest forwarder
+      // half-closes after every request, and Bun's HTTP server drops a
+      // half-closed request before answering. Connection: close ends inner.
+      inner.write(first)
+      vm.pipe(inner, { end: false })
+      inner.pipe(vm)
+      vm.resume()
+    },
     async close() {
       for (const s of open) s.destroy()
-      await new Promise<void>((r) => server.close(() => r()))
+      await Promise.all([
+        new Promise<void>((r) => server.close(() => r())),
+        new Promise<void>((r) => plainServer.close(() => r())),
+      ])
       await rm(dir, { recursive: true, force: true })
     },
   }
