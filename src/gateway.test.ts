@@ -31,6 +31,7 @@ let egress: Server
 let bridge: Server
 let upstream: ReturnType<typeof httpsServer>
 let proxyPort: number
+let egressSocket: string
 let caPath: string
 let placeholder: string
 const received: {
@@ -125,6 +126,7 @@ beforeAll(async () => {
     for await (const e of session.events) events.push(e)
   })()
   const socketPath = join(base, 'e.sock')
+  egressSocket = socketPath
   egress = await session.listen(socketPath)
   bridge = createServer((c) => {
     const s = connect(socketPath)
@@ -405,4 +407,170 @@ test('a host a key goes to, with no rule: a read passes with the key, a write is
   expect(write.status).toBe(403)
   expect(JSON.parse(write.body).rixse.status).toBe('held')
   expect(received.length).toBe(before + 1)
+})
+
+/** Sends a plain HTTP forward-proxy request (workerd `style = proxy` format)
+ *  straight to the gateway proxy port, without CONNECT or client TLS. */
+async function proxyRequest(
+  raw: string,
+  halfClose = false,
+): Promise<{ status: number; head: string; body: string }> {
+  // Half-close tests connect straight to the egress unix socket (which sets
+  // allowHalfOpen: true, like the guest forwarder's vsock connection).
+  const s = halfClose
+    ? connect(egressSocket)
+    : connect({ host: '127.0.0.1', port: proxyPort })
+  await new Promise<void>((r) => s.once('connect', () => r()))
+  if (halfClose) s.end(raw, 'latin1')
+  else s.write(raw, 'latin1')
+  const full = await new Promise<string>((r) => {
+    let all = ''
+    s.on('data', (c) => (all += c.toString('utf8')))
+    s.on('close', () => r(all))
+  })
+  const sep = full.indexOf('\r\n\r\n')
+  const head = sep >= 0 ? full.slice(0, sep) : full
+  let body = sep >= 0 ? full.slice(sep + 4) : ''
+  // Decode chunked transfer-encoding when present.
+  if (/transfer-encoding:\s*chunked/i.test(head)) {
+    let out = ''
+    let rest = body
+    while (rest.length) {
+      const nl = rest.indexOf('\r\n')
+      if (nl < 0) break
+      const n = parseInt(rest.slice(0, nl), 16)
+      if (!n) break
+      out += rest.slice(nl + 2, nl + 2 + n)
+      rest = rest.slice(nl + 2 + n + 2)
+    }
+    body = out
+  }
+  const status = Number(/^HTTP\/1\.[01] (\d{3})/.exec(head)?.[1] ?? 0)
+  return { status, head, body }
+}
+
+test('HTTP forward-proxy on an intercepted host swaps placeholders, redacts echoes and enforces rules', async () => {
+  const before = received.length
+  // Read allowed by rule: placeholder swapped, echoed real key redacted back.
+  const read = await proxyRequest(
+    [
+      `GET ${DNS} HTTP/1.1`,
+      `Host: ${CF}`,
+      `Authorization: Bearer ${placeholder}`,
+      '',
+      '',
+    ].join('\r\n'),
+    true, // half-closed socket still gets the whole response
+  )
+  expect(read.status).toBe(200)
+  expect(received.length).toBe(before + 1)
+  expect(received.at(-1)!.auth).toBe('Bearer cf_READ_real')
+  expect(read.body).not.toContain('cf_READ_real')
+  expect(JSON.parse(read.body).auth).toBe(`Bearer ${placeholder}`)
+
+  // Write held by rule (with chunked body) and sent with approved key on yes.
+  const hexLen = RECORD.length.toString(16)
+  const heldRes = await proxyRequest(
+    [
+      `POST ${DNS} HTTP/1.1`,
+      `Host: ${CF}`,
+      `Authorization: Bearer ${placeholder}`,
+      'Content-Type: application/json',
+      'Transfer-Encoding: chunked',
+      '',
+      hexLen,
+      RECORD,
+      '0',
+      '',
+      '',
+    ].join('\r\n'),
+  )
+  expect(heldRes.status).toBe(403)
+  const heldJson = JSON.parse(heldRes.body)
+  expect(heldJson.rixse.status).toBe('held')
+  const id = heldJson.rixse.request as string
+  expect(received.length).toBe(before + 1) // never reached upstream while held
+  const shown = inbox.held(base, id)!
+  expect(Buffer.from(shown.body, 'base64').toString()).toBe(RECORD)
+  expect(JSON.stringify(shown)).not.toContain('cf_')
+
+  await session.decide(id, 'yes', 'gg.addis.human.sami', shown.hash)
+  await until(() => events.some((e) => e.event === 'sent' && e.request === id))
+  expect(received.length).toBe(before + 2)
+  expect(received.at(-1)!.auth).toBe('Bearer cf_EDIT_real')
+  expect(received.at(-1)!.body).toBe(RECORD)
+
+  // Write denied sends nothing.
+  const denyRes = await proxyRequest(
+    [
+      `POST ${DNS} HTTP/1.1`,
+      `Host: ${CF}`,
+      `Authorization: Bearer ${placeholder}`,
+      `Content-Length: ${RECORD.length}`,
+      '',
+      RECORD,
+    ].join('\r\n'),
+  )
+  expect(denyRes.status).toBe(403)
+  const denyId = JSON.parse(denyRes.body).rixse.request as string
+  await session.decide(denyId, 'no', 'gg.addis.human.sami')
+  await Bun.sleep(50)
+  expect(received.length).toBe(before + 2)
+
+  // Forbidden rule returns denied, never held.
+  const forbidden = await proxyRequest(
+    [
+      `DELETE https://${CF}/client/v4/accounts/1/tokens/2 HTTP/1.1`,
+      `Host: ${CF}`,
+      `Authorization: Bearer ${placeholder}`,
+      '',
+      '',
+    ].join('\r\n'),
+  )
+  expect(forbidden.status).toBe(403)
+  expect(JSON.parse(forbidden.body).rixse.status).toBe('denied')
+
+  // Path traversal and method override are refused before rules.
+  const traversal = await proxyRequest(
+    `GET https://${CF}/client/v4/zones/../accounts/1 HTTP/1.1\r\nHost: ${CF}\r\nAuthorization: Bearer ${placeholder}\r\n\r\n`,
+  )
+  expect(traversal.status).toBe(400)
+  const override = await proxyRequest(
+    `GET ${DNS} HTTP/1.1\r\nHost: ${CF}\r\nAuthorization: Bearer ${placeholder}\r\nX-HTTP-Method-Override: DELETE\r\n\r\n`,
+  )
+  expect(override.status).toBe(400)
+
+  // Placeholder sent to another intercepted host is refused without calling vault.
+  const sendsBefore = sends.length
+  const wrongHost = await proxyRequest(
+    `GET https://api.stripe.com/v1/charges HTTP/1.1\r\nHost: api.stripe.com\r\nAuthorization: Bearer ${placeholder}\r\n\r\n`,
+  )
+  expect(wrongHost.status).toBe(403)
+  expect(sends.length).toBe(sendsBefore)
+
+  // Governed host without a key: listed passes, unlisted is refused.
+  const listed = await proxyRequest(
+    'GET https://status.example.com/ HTTP/1.1\r\nHost: status.example.com\r\n\r\n',
+  )
+  expect(listed.status).toBe(200)
+  const unlisted = await proxyRequest(
+    'GET https://nowhere.example.com/ HTTP/1.1\r\nHost: nowhere.example.com\r\n\r\n',
+  )
+  expect(unlisted.status).toBe(403)
+  expect(unlisted.body).toContain('not on the whitelist')
+
+  // A second pipelined request on the same socket is never processed
+  // (either rejected outright or cut off after the first request).
+  const beforePipe = received.length
+  const pipelined = await proxyRequest(
+    `GET ${DNS} HTTP/1.1\r\nHost: ${CF}\r\nAuthorization: Bearer ${placeholder}\r\n\r\n` +
+      `GET ${DNS} HTTP/1.1\r\nHost: ${CF}\r\nAuthorization: Bearer ${placeholder}\r\n\r\n`,
+  )
+  expect([200, 400]).toContain(pipelined.status)
+  await Bun.sleep(50)
+  expect(received.length).toBeLessThanOrEqual(beforePipe + 1)
+
+  const log = await readFile(join(base, 'egress.log'), 'utf8')
+  expect(log).not.toContain('cf_READ_real')
+  expect(log).not.toContain('cf_EDIT_real')
 })
